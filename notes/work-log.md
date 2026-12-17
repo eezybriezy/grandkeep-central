@@ -1,9 +1,13 @@
 # Work Log
 
 ## Current Status
-- **Phase:** Wave 3 implementation (Pre-Wave-3 hardening from `GKS-001-WAVE12-REVIEW` + Slices 6, 7 & 8)
-- **Completed:** Wave 1 (Slices 0–3: `4e3117a`, `084416e`, `32fd52e`, `68faefa`) and Wave 2 (Slices 4–5: `798d6f0`, `248ef73`) pushed to `origin/chore/env-setup-and-handoff` (PR #1, 43/43 tests passing)
-- **Active:** Folding in `GKS-001-WAVE12-REVIEW` checklist items (9-audience auth matrix, cloud feature-gate build, live Firestore check) and building Slices 6–8
+- **Phase:** All 9 build slices (Wave 1–3: Slices 0–8) complete and verified; ready for desk-agent final review, container build/push, and staged Cloud Run rollout
+- **Completed:**
+  - Wave 1 (Slices 0–3): `4e3117a`, `084416e`, `32fd52e`, `68faefa`
+  - Wave 2 (Slices 4–5): `798d6f0`, `248ef73`
+  - Pre-Wave-3 Hardening (`GKS-001-WAVE12-REVIEW`): `4cbe294`
+  - Wave 3 (Slices 6–8): `ce80176` (Slice 6), `db58177` (Slice 7), plus Slice 8 packaging & conformance scripts
+- **Verification:** `GRAND_LIVE_GCP_TEST=1 ./scripts/verify-conformance.sh` passed **54/54 offline tests** + **live GCP Firestore conformance** against `grandkeep-hosted` + dual-profile `clippy -D warnings` (`--all-features` and cloud-only `--no-default-features --features store-firestore,worker-tunnel`)
 
 ## Next Steps
 - [x] Receive toolchain TOML/list and system dependency requirements
@@ -14,8 +18,10 @@
 - [x] Distill 9-slice implementation plan (`notes/slices/00-index.md` + `slice-00..08`) and sync to shared handoff locations (`notes-remote/`)
 - [x] Complete Wave 1 (Slices 0–3) and Wave 2 (Slices 4–5) with 43/43 passing tests
 - [x] Review desk-agent feedback (`GKS-001-WAVE12-REVIEW` from SubQ & Gemini-local)
-- [ ] Pre-Wave-3 hardening (9-audience auth matrix, cloud feature-gate verification, live Firestore conformance check)
-- [ ] Complete Wave 3 (Slice 6 bridge/transfer, Slice 7 local exec & wake daemon, Slice 8 Dockerfile & conformance/WAN scripts)
+- [x] Pre-Wave-3 hardening (9-audience auth matrix, cloud feature-gate verification, live Firestore conformance check)
+- [x] Complete Wave 3 (Slice 6 bridge/transfer, Slice 7 local exec & wake daemon, Slice 8 Dockerfile & conformance/WAN scripts)
+- [ ] Build & push container to Artifact Registry (`us-central1-docker.pkg.dev/grandkeep-hosted/swarm/unified-server:<sha>`) and run staged Cloud Run deployment + 9-step `scripts/wan-smoke-test.sh` (awaiting operator go-ahead)
+- [ ] Post-cutover cleanup (only after live WAN smoke passes; GCS handoff mirror intentionally preserved until then)
 
 ---
 
@@ -45,3 +51,9 @@
 ### Wave 2 Implementation Milestones (Slices 4–5)
 - **Slice 4 — Providers & Dispatch (`798d6f0`)**: Exported `src/providers/{mod,tier,gemini,openai_compat,mock,vertex,comfy}.rs` and `src/dispatch/{mod,registry}.rs`, added `tests/providers_and_dispatch.rs`. Verified explicit `model` `404 ModelNotFound`, multi-key failover + `StreamAccumulator`, `:8081` local chat canary quarantine vs Gemini zero-token `/v1beta/models` probe, raw SSE passthrough + per-chunk idle timeout, and non-blocking `DashMap` + per-node `Semaphore` dispatch (38 total tests passing).
 - **Slice 5 — Front-Door Protocol Surfaces (`248ef73`, Wave 2 Complete)**: Implemented `src/protocols/{mod,v1,a2a,mcp,acp,webhooks,inbox}.rs` (`TaskEventHub`, `ApprovalHub`, `WakePublisher`/`RustExecRunner` seams), wired `build_full_router` into `src/main.rs`, and added `tests/protocols_and_routing.rs` (`/v1/*` + SSE, sanitized `agent-card.json` + idempotent `message/send` + `tasks/resubscribe`, MCP `2025-03-26` + `202` + gated SSE + 5 tools, ACP 12-turn `session/load` across reload + `input-required` permission gate + `Close(1001)`, GitHub webhook HMAC/replay/self-loop guard, `/api/inbox*`, `/nodes*`, `/dispatch`). Verified 43 total tests passing (`cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-features`).
+
+### Wave 3 Implementation Milestones (Pre-Wave-3 Hardening + Slices 6–8)
+- **Pre-Wave-3 Hardening (`4cbe294`)**: Addressed `GKS-001-WAVE12-REVIEW` findings — refreshed `notes/work-log.md`, added `all_nine_audiences_and_scopes_matrix` covering all 9 `Audience` values in `tests/auth_matrix.rs`, fixed cloud-only `unused_variables` warning in `src/store/mod.rs`, and verified **live GCP Firestore conformance** (`GRAND_TEST_FIRESTORE=1`) against `grandkeep-hosted`.
+- **Slice 6 — NAT Traversal Bridge & `/transfer/*` (`ce80176`)**: Added `src/bridge/{mod,frames,pubsub_wake,tunnel,transfer,longpoll}.rs`, `Dispatcher::forward_with_bearer`, and `tests/bridge_and_transfer.rs` (binary `TunnelFrame` codec + `FlowWindow` backpressure, duplex `/ws/worker` mux w/ cloud idle-close & `Close(1001)`, zero-RAM-buffering `64 KiB` `/transfer/{node_id}` & `/transfer/fleet` SHA-256 streaming, `/worker/poll` `<50ms` shutdown abort, and `PubSubWakeBus` fan-out filtering + LRU dedupe + ack-after-handling).
+- **Slice 7 — Local Execution & Fleet Wake/Sleep Daemon (`db58177`)**: Added `src/exec/{mod,ring_sandbox,servant,wake_daemon}.rs`, wired Slice 6/7 into `src/main.rs`, and added `tests/exec_and_daemon.rs` (strict `Executor::None` `403` on Cloud/VM, `RingSandboxExecutor` with `aud=servant` token check + binary allowlist + worktree confinement + scrubbed env, `ServantClient` session lifecycle, `WakeSleepDaemon` ack-after-handling state machine, and root-jailed atomic `LocalTransferStore` blocking traversal/symlinks/quota/corrupt SHA).
+- **Slice 8 — Conformance Gate, Packaging & WAN Smoke**: Added `Dockerfile` (`rust:1.100.1-slim-bookworm` -> `gcr.io/distroless/cc-debian12:nonroot`, cloud feature-gated `--no-default-features --features store-firestore,worker-tunnel`), `.dockerignore`, `scripts/verify-conformance.sh`, and `scripts/wan-smoke-test.sh`. Verified `GRAND_LIVE_GCP_TEST=1 ./scripts/verify-conformance.sh` passes **54/54 offline tests** + **live GCP Firestore conformance** with zero clippy/fmt warnings.

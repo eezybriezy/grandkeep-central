@@ -367,8 +367,14 @@ async fn mux_concurrent_dispatch_and_12mib_transfer_integrity() {
     assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
 
     let _worker_handle = spawn_mock_worker(ws);
-    // Wait briefly for worker registration
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Wait deterministically for worker registration in both tunnel hub and NodeRegistry
+    for _ in 0..80 {
+        if bridge.hub.conn_id_for_node("pc-1").await.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(bridge.hub.conn_id_for_node("pc-1").await.is_some());
     assert_eq!(bridge.hub.active_connection_count(), 1);
 
     // 12.5 MiB payload (> 10 MiB JSON cap) verifying zero-cap /transfer/* + FlowWindow backpressure
