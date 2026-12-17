@@ -1,0 +1,83 @@
+# Unified Grandkeep Server — Single-Binary Rust Manifest (Edition 2024 / Resolver 3)
+# Target GCP project: grandkeep-hosted (us-central1)
+# Blueprint: 07-joint-blueprint.md | 08-gcp-inclusion.md | brie-informative.md
+# Design invariant: 100% pure Rust (rustls + redb + Firestore REST v1) — zero OpenSSL / libsqlite3 / CGO.
+
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "grandkeep-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+description = "Unified Rust hub/worker binary: /v1 gateway, A2A, MCP, ACP WS, SREVAR dispatch, vault-oauth, Firestore/redb Store"
+
+[features]
+# Default compiles every profile into one binary so `--profile cloud|local|vm` works from a single artifact.
+default = ["store-firestore", "store-redb", "worker-tunnel", "local-exec"]
+store-firestore = []
+store-redb = ["dep:redb"]
+worker-tunnel = ["dep:tokio-tungstenite"]
+local-exec = []
+# Optional Phase 2 / opt-in flags:
+vertex = []
+comfy = []
+ractor-supervision = ["dep:ractor"]
+dev-env-file = ["dep:dotenvy"]
+
+[dependencies]
+# --- Layer 1: Edge, HTTP/2, SSE, WebSockets, Graceful 10s SIGTERM Drain ---
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+axum = { version = "0.8.9", features = ["ws", "http2", "macros"] }
+tower = { version = "0.5.3", features = ["limit", "timeout"] }
+tower-http = { version = "0.6.11", features = ["limit", "trace", "cors", "timeout", "request-id", "util"] }
+http = "1.6.0"
+http-body-util = "0.1.5"
+futures-util = "0.3.34"
+bytes = "1.12.2"
+
+# --- Layer 2: Auth (Hardened vault-oauth), Secrets & GitHub HMAC ---
+hmac = "0.12.1"
+sha2 = "0.10.9"
+subtle = "2.6.1"
+zeroize = { version = "1.9.2", features = ["derive"] }
+base64 = "0.22.1"
+uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
+
+# --- Layer 3, 4 & 5: Providers (Gemini/Vertex/OpenAI-compat), Firestore/PubSub REST, Dispatch, /ws/worker ---
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2"] }
+tokio-tungstenite = { version = "0.29.0", optional = true, features = ["rustls-tls-webpki-roots"] }
+dashmap = "6.2.1"
+ractor = { version = "0.16.6", optional = true }
+url = "2.5.9"
+percent-encoding = "2.3.2"
+
+# --- Layer 7: Local Embedded Store (Cloud uses Firestore REST v1 over reqwest + Metadata ADC) ---
+redb = { version = "5.0.1", optional = true }
+
+# --- Config (Fail-Loud Settings), Errors & Cloud Logging Structured Telemetry ---
+clap = { version = "4.6.10", features = ["derive", "env"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+thiserror = "2.0.21"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["json", "env-filter"] }
+dotenvy = { version = "0.15.7", optional = true }
+
+[dev-dependencies]
+# Conformance suites: Store (redb + Firestore), Auth Matrix, A2A/MCP/ACP wire fixtures, MockProvider
+tower = { version = "0.5.3", features = ["util"] }
+tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
+rand = "0.10.5"
+
+[profile.release]
+# Lean ~15-25 MB static/distroless binary for Cloud Run (us-central1)
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

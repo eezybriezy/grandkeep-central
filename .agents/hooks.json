@@ -1,0 +1,11 @@
+{
+  "toolchain-usage-tracker": {
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ../scripts/track-toolchain-usage.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

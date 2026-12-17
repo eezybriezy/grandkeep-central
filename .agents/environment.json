@@ -1,0 +1,3 @@
+{
+  "install": "sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq mold musl-tools && rustup toolchain install 1.100.1 --profile minimal -c rustfmt -c clippy -c rust-src -c rust-analyzer -t x86_64-unknown-linux-gnu -t x86_64-unknown-linux-musl && rustup default 1.100.1"
+}
