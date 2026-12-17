@@ -194,11 +194,16 @@ impl FlowWindow {
     }
 
     /// Consumes up to `want` bytes of send credit, waiting asynchronously if the window is empty.
+    /// Registers and enables the `Notify` waiter BEFORE checking `available` to eliminate lost wakeups.
     pub async fn acquire(&self, want: usize) -> usize {
         if want == 0 {
             return 0;
         }
         loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let cur = self.available.load(Ordering::Acquire);
             if cur > 0 {
                 let take = cur.min(want);
@@ -211,7 +216,7 @@ impl FlowWindow {
                 }
                 continue;
             }
-            self.notify.notified().await;
+            notified.await;
         }
     }
 }

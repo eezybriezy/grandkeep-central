@@ -21,7 +21,9 @@ use grandkeep_server::auth::AuthService;
 use grandkeep_server::auth::tickets::WS_TICKET_SUBPROTOCOL_PREFIX;
 use grandkeep_server::auth::tokens::{Audience, mint_token};
 use grandkeep_server::bridge::BridgeState;
-use grandkeep_server::bridge::frames::{StreamKind, TRANSFER_CHUNK_SIZE, TunnelFrame};
+use grandkeep_server::bridge::frames::{
+    DEFAULT_STREAM_WINDOW, FlowWindow, StreamKind, TRANSFER_CHUNK_SIZE, TunnelFrame,
+};
 use grandkeep_server::bridge::pubsub_wake::PubSubWakeBus;
 use grandkeep_server::config::Profile;
 use grandkeep_server::dispatch::registry::NodeRegistry;
@@ -164,10 +166,11 @@ fn spawn_mock_worker(
             }
         });
 
-        // Per-stream accumulator for incoming PUT / HttpDispatch
+        // Per-stream accumulator for incoming PUT / HttpDispatch + outbound GET flow windows
         let files: Arc<Mutex<HashMap<String, Bytes>>> = Arc::new(Mutex::new(HashMap::new()));
         let mut active_puts: HashMap<u64, (String, Vec<u8>)> = HashMap::new();
         let mut active_dispatches: HashMap<u64, (String, Vec<u8>)> = HashMap::new();
+        let mut get_windows: HashMap<u64, Arc<FlowWindow>> = HashMap::new();
 
         while let Some(Ok(msg)) = ws_rx.next().await {
             let frame = match msg {
@@ -200,6 +203,8 @@ fn spawn_mock_worker(
                         } else if method == "GET" {
                             let data = files.lock().unwrap().get(&rel).cloned();
                             let tx = out_tx.clone();
+                            let win = Arc::new(FlowWindow::new(DEFAULT_STREAM_WINDOW));
+                            get_windows.insert(stream_id, win.clone());
                             tokio::spawn(async move {
                                 match data {
                                     Some(bytes) => {
@@ -218,16 +223,25 @@ fn spawn_mock_worker(
                                         for (seq, chunk) in
                                             bytes.chunks(TRANSFER_CHUNK_SIZE).enumerate()
                                         {
-                                            let is_last =
-                                                ((seq + 1) * TRANSFER_CHUNK_SIZE) >= bytes.len();
-                                            let _ = tx
-                                                .send(TunnelFrame::DataChunk {
-                                                    stream_id,
-                                                    seq: seq as u64,
-                                                    data: Bytes::copy_from_slice(chunk),
-                                                    eof: is_last,
-                                                })
-                                                .await;
+                                            let mut off = 0usize;
+                                            while off < chunk.len() {
+                                                let granted = win.acquire(chunk.len() - off).await;
+                                                let end = off + granted;
+                                                let is_last = ((seq + 1) * TRANSFER_CHUNK_SIZE)
+                                                    >= bytes.len()
+                                                    && end == chunk.len();
+                                                let _ = tx
+                                                    .send(TunnelFrame::DataChunk {
+                                                        stream_id,
+                                                        seq: seq as u64,
+                                                        data: Bytes::copy_from_slice(
+                                                            &chunk[off..end],
+                                                        ),
+                                                        eof: is_last,
+                                                    })
+                                                    .await;
+                                                off = end;
+                                            }
                                         }
                                         let _ = tx
                                             .send(TunnelFrame::TrailerSha256 {
@@ -325,9 +339,18 @@ fn spawn_mock_worker(
                             .await;
                     }
                 }
+                TunnelFrame::WindowUpdate {
+                    stream_id,
+                    credit_bytes,
+                } => {
+                    if let Some(win) = get_windows.get(&stream_id) {
+                        win.add_credit(credit_bytes as usize);
+                    }
+                }
                 TunnelFrame::CancelStream { stream_id, .. } => {
                     active_puts.remove(&stream_id);
                     active_dispatches.remove(&stream_id);
+                    get_windows.remove(&stream_id);
                 }
                 TunnelFrame::Ping { ts_ms } => {
                     let _ = out_tx.send(TunnelFrame::Pong { ts_ms }).await;
@@ -720,4 +743,39 @@ async fn pubsub_wake_bus_filters_fanout_dedupes_and_acks_after_handling() {
         .await
         .unwrap();
     assert_eq!(*acked.lock().unwrap(), vec!["ack-good-1".to_string()]);
+}
+
+#[tokio::test]
+async fn ws_worker_ticket_node_id_cannot_be_overridden_by_header() {
+    let (_auth, shutdown, _reg, _disp, _bridge, router, _guard) = make_bridge_env(None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sd = shutdown.clone();
+    tokio::spawn(async move {
+        let _ = serve(listener, router, sd).await;
+    });
+
+    let client = reqwest::Client::new();
+    // Ticket is explicitly bound to node_id = "pc-1"
+    let ticket = mint_worker_ticket(addr, &client).await;
+    let mut req = format!("ws://{addr}/ws/worker")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        axum::http::header::SEC_WEBSOCKET_PROTOCOL,
+        HeaderValue::from_str(&format!("{WS_TICKET_SUBPROTOCOL_PREFIX}{ticket}")).unwrap(),
+    );
+    // Attempt to impersonate another node via header -> MUST be rejected with 403 Forbidden
+    req.headers_mut()
+        .insert("x-grandkeep-node-id", HeaderValue::from_static("pc-evil"));
+
+    let err = tokio_tungstenite::connect_async(req).await.unwrap_err();
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected HTTP 403 Forbidden, got {other:?}"),
+    }
+
+    shutdown.trigger_shutdown();
 }

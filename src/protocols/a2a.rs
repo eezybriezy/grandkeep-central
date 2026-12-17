@@ -149,15 +149,28 @@ pub(crate) async fn update_task_status(
             .await
         {
             Ok(_) => {
-                state.task_events.publish(
-                    task_id,
+                let is_final = is_terminal_state(new_state);
+                let event = if let Some(ref art) = artifact {
                     json!({
+                        "kind": "artifact-update",
+                        "taskId": task_id,
+                        "status": rec.payload["status"],
+                        "artifact": art,
+                        "artifacts": rec.payload["artifacts"],
+                        "final": is_final,
+                        "task": rec.payload,
+                    })
+                } else {
+                    json!({
+                        "kind": "status-update",
                         "taskId": task_id,
                         "status": rec.payload["status"],
                         "artifacts": rec.payload["artifacts"],
+                        "final": is_final,
                         "task": rec.payload,
-                    }),
-                );
+                    })
+                };
+                state.task_events.publish(task_id, event);
                 return Ok(rec.payload);
             }
             Err(StoreError::Conflict) => continue,
@@ -167,6 +180,35 @@ pub(crate) async fn update_task_status(
     Err(RouterError::Conflict(format!(
         "CAS conflict updating task '{task_id}'"
     )))
+}
+
+fn meta_str<'a>(gk: &'a Value, flat: &'a Value, keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        if let Some(s) = gk
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+        if let Some(s) = flat
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn meta_bool(gk: &Value, flat: &Value, key: &str) -> bool {
+    gk.get(key)
+        .and_then(Value::as_bool)
+        .or_else(|| flat.get(key).and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 async fn execute_a2a_task(
@@ -181,22 +223,19 @@ async fn execute_a2a_task(
 
     update_task_status(&state, &task_id, "working", None, None).await?;
 
-    let gk = params
-        .get("metadata")
-        .and_then(|m| m.get("grandkeep"))
+    let flat_meta = params.get("metadata").cloned().unwrap_or_else(|| json!({}));
+    let gk = flat_meta
+        .get("grandkeep")
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    let node_id = gk
-        .get("node_id")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let model = gk.get("model").and_then(Value::as_str).map(str::to_string);
-    let wake = gk.get("wake").and_then(Value::as_bool).unwrap_or(false);
+    let node_id = meta_str(&gk, &flat_meta, &["node_id", "nodeId"]);
+    let model = meta_str(&gk, &flat_meta, &["model"]);
+    let wake = meta_bool(&gk, &flat_meta, "wake");
 
     if wake && let Some(publisher) = state.wake_publisher.read().await.clone() {
         let _ = publisher
-            .publish_wake("a2a", node_id.as_deref(), gk.clone())
+            .publish_wake("a2a", node_id.as_deref(), flat_meta.clone())
             .await;
     }
 
@@ -208,8 +247,8 @@ async fn execute_a2a_task(
         }
         res = async {
             if let Some(nid) = node_id {
-                let method = gk.get("method").and_then(Value::as_str).unwrap_or("POST").to_string();
-                let path = gk.get("path").and_then(Value::as_str).unwrap_or("/dispatch").to_string();
+                let method = meta_str(&gk, &flat_meta, &["method"]).unwrap_or_else(|| "POST".to_string());
+                let path = meta_str(&gk, &flat_meta, &["path"]).unwrap_or_else(|| "/dispatch".to_string());
                 let body_bytes = serde_json::to_vec(&params).ok().map(Bytes::from);
                 let resp = state
                     .dispatcher
@@ -452,10 +491,23 @@ fn build_task_sse_stream(
         .and_then(Value::as_str)
         .is_some_and(is_terminal_state);
 
+    let task_id = snapshot
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let initial_result = json!({
+        "kind": "status-update",
+        "taskId": task_id,
+        "status": snapshot["status"],
+        "artifacts": snapshot["artifacts"],
+        "final": terminal,
+        "task": snapshot,
+    });
     let initial_payload = json!({
         "jsonrpc": "2.0",
         "id": rpc_id,
-        "result": snapshot,
+        "result": initial_result,
     });
     let initial_event = Ok::<Event, Infallible>(
         Event::default()

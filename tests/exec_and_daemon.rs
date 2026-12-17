@@ -551,3 +551,109 @@ async fn wake_sleep_daemon_loopback_wakes_transfers_and_sleeps() {
 
     shutdown.trigger_shutdown();
 }
+
+#[tokio::test]
+async fn servant_client_uses_session_paths_and_scales_token_ttl_above_exec_timeout() {
+    use axum::extract::Path;
+    use axum::http::HeaderMap;
+    use axum::routing::delete;
+    use grandkeep_server::auth::keyring::Keyring;
+    use grandkeep_server::auth::tokens::verify_token;
+    use grandkeep_server::dispatch::registry::{NodeInfo, NodeTransport};
+    use grandkeep_server::exec::ExecResult;
+    use grandkeep_server::exec::servant::ServantClient;
+
+    let (work_dir, _guard) = make_temp_dir("servant-ttl");
+    let db_path = work_dir.join("servant.redb");
+    let store = Arc::new(Store::Redb(RedbStore::open(&db_path).unwrap()));
+    let keyring = Keyring::new(parse_signing_keys("v1:servant-ttl-secret").unwrap()).unwrap();
+    let keyring_srv = keyring.clone();
+
+    let seen_ttl = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen_ttl_srv = seen_ttl.clone();
+
+    let servant_app = Router::new()
+        .route("/session", post(|| async { Json(json!({ "ok": true })) }))
+        .route(
+            "/session/{sid}/exec",
+            post(move |Path(sid): Path<String>, headers: HeaderMap| {
+                let kr = keyring_srv.clone();
+                let ttl_out = seen_ttl_srv.clone();
+                async move {
+                    let bearer = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.strip_prefix("Bearer "))
+                        .unwrap();
+                    let claims = verify_token(
+                        &kr,
+                        bearer,
+                        Audience::Servant,
+                        Some("exec:session"),
+                        now_unix_secs(),
+                    )
+                    .unwrap();
+                    ttl_out.store(claims.exp - claims.iat, std::sync::atomic::Ordering::SeqCst);
+                    Json(ExecResult {
+                        exit_code: 0,
+                        stdout: format!("ok:{sid}"),
+                        stderr: String::new(),
+                        timed_out: false,
+                        workdir: "/work".into(),
+                    })
+                }
+            }),
+        )
+        .route(
+            "/session/{sid}",
+            delete(|| async { Json(json!({ "closed": true })) }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, servant_app).await;
+    });
+
+    let registry = Arc::new(NodeRegistry::new(NodeRepo::new(store)));
+    registry
+        .register(NodeInfo {
+            node_id: "servant-1".into(),
+            name: "Local Servant".into(),
+            capabilities: vec!["rust_exec".into()],
+            transport: NodeTransport::DirectHttp {
+                base_url: format!("http://{addr}"),
+            },
+            max_concurrency: 4,
+            last_seen: 100,
+        })
+        .await
+        .unwrap();
+
+    let dispatcher = Arc::new(Dispatcher::new(registry));
+    let client = ServantClient::new("servant-1", dispatcher, keyring);
+
+    let sid = client.create_session(Some("s-600")).await.unwrap();
+    let res = client
+        .execute(ExecRequest {
+            command: "cargo".into(),
+            args: vec!["test".into()],
+            ring: RingLevel::Worker,
+            authority: AuthorityClass::Working,
+            session_id: Some(sid.clone()),
+            rel_cwd: None,
+            timeout_secs: Some(600),
+            servant_token: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.stdout, "ok:s-600");
+    assert_eq!(
+        seen_ttl.load(std::sync::atomic::Ordering::SeqCst),
+        660,
+        "servant token TTL must exceed 600s exec timeout"
+    );
+
+    let closed = client.close_session(&sid).await.unwrap();
+    assert_eq!(closed["closed"], true);
+}

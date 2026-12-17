@@ -199,6 +199,7 @@ async fn handle_transfer_get(
                     }
                 }
                 InboundStreamEvent::Trailer(trailer) => {
+                    stream.mark_finished();
                     let actual = hex_encode(&hasher.finalize());
                     if !trailer.sha256_hex.is_empty()
                         && !actual.eq_ignore_ascii_case(&trailer.sha256_hex)
@@ -226,6 +227,7 @@ async fn handle_transfer_get(
                     return;
                 }
                 InboundStreamEvent::Canceled(reason) => {
+                    stream.mark_finished();
                     let _ = tx
                         .send(Err(std::io::Error::other(format!(
                             "worker canceled transfer: {reason}"
@@ -359,7 +361,10 @@ async fn handle_transfer_put(
     }
 
     let head = match tokio::time::timeout(Duration::from_secs(30), &mut stream.head_rx).await {
-        Ok(Ok(h)) => h,
+        Ok(Ok(h)) => {
+            stream.mark_finished();
+            h
+        }
         Ok(Err(_)) => {
             return RouterError::UpstreamUnavailable("worker closed before transfer ack".into())
                 .into_response();
@@ -473,12 +478,15 @@ async fn handle_transfer_fleet(
                 return json!({ "node_id": node_id, "status": 502, "error": e.to_string() });
             }
             match tokio::time::timeout(Duration::from_secs(30), &mut stream.head_rx).await {
-                Ok(Ok(head)) => json!({
-                    "node_id": node_id,
-                    "status": head.status,
-                    "bytes": total_bytes,
-                    "sha256": sha,
-                }),
+                Ok(Ok(head)) => {
+                    stream.mark_finished();
+                    json!({
+                        "node_id": node_id,
+                        "status": head.status,
+                        "bytes": total_bytes,
+                        "sha256": sha,
+                    })
+                }
                 _ => json!({
                     "node_id": node_id,
                     "status": 504,

@@ -328,6 +328,17 @@ async fn handle_acp_socket(socket: WebSocket, state: ProtocolState, meta: Ticket
                     }),
                 )
                 .await;
+                let reply_text = reply_val
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("message"))
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .or_else(|| reply_val.get("text").and_then(Value::as_str))
+                    .or_else(|| reply_val.get("raw").and_then(Value::as_str))
+                    .map(String::from)
+                    .unwrap_or_else(|| reply_val.to_string());
+
                 send_json(
                     &out_tx,
                     json!({
@@ -337,7 +348,7 @@ async fn handle_acp_socket(socket: WebSocket, state: ProtocolState, meta: Ticket
                             "sessionId": session_id,
                             "update": {
                                 "sessionUpdate": "agent_message_chunk",
-                                "content": reply_val
+                                "content": { "type": "text", "text": reply_text }
                             }
                         }
                     }),

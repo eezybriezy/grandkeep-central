@@ -81,17 +81,25 @@ impl WorkerConn {
     }
 }
 
+/// Maximum response bytes buffered by unary `TunnelForwarder::forward_tunnel` (10 MiB; use `/transfer/*` for larger streams).
+pub const MAX_DISPATCH_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
 /// Duplex handle returned to callers (`/transfer/*`, streaming dispatch) for a multiplexed tunnel stream.
 pub struct DuplexTunnelStream {
     pub stream_id: u64,
     conn: Arc<WorkerConn>,
     send_window: Arc<FlowWindow>,
     next_seq: u64,
+    finished: bool,
     pub head_rx: oneshot::Receiver<ResponseHeadInfo>,
     pub events_rx: mpsc::Receiver<InboundStreamEvent>,
 }
 
 impl DuplexTunnelStream {
+    pub fn mark_finished(&mut self) {
+        self.finished = true;
+    }
+
     /// Sends a raw data chunk honoring `FlowWindow` backpressure (`<= TRANSFER_CHUNK_SIZE` slices).
     pub async fn send_chunk(&mut self, data: Bytes, eof: bool) -> Result<(), RouterError> {
         if data.is_empty() {
@@ -166,7 +174,8 @@ impl DuplexTunnelStream {
             .map_err(|_| RouterError::UpstreamUnavailable("worker tunnel closed".into()))
     }
 
-    pub async fn cancel(&self, reason: impl Into<String>) {
+    pub async fn cancel(&mut self, reason: impl Into<String>) {
+        self.finished = true;
         self.conn.streams.remove(&self.stream_id);
         let _ = self
             .conn
@@ -182,6 +191,12 @@ impl DuplexTunnelStream {
 impl Drop for DuplexTunnelStream {
     fn drop(&mut self) {
         self.conn.streams.remove(&self.stream_id);
+        if !self.finished {
+            let _ = self.conn.outbound_tx.try_send(TunnelFrame::CancelStream {
+                stream_id: self.stream_id,
+                reason: "stream dropped by caller".into(),
+            });
+        }
     }
 }
 
@@ -231,7 +246,7 @@ impl WorkerTunnelHub {
 
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let (head_tx, head_rx) = oneshot::channel();
-        let (event_tx, events_rx) = mpsc::channel(32);
+        let (event_tx, events_rx) = mpsc::channel(64);
         let send_window = Arc::new(FlowWindow::new(DEFAULT_STREAM_WINDOW));
 
         let active = Arc::new(ActiveStream {
@@ -263,6 +278,7 @@ impl WorkerTunnelHub {
             conn,
             send_window,
             next_seq: 0,
+            finished: false,
             head_rx,
             events_rx,
         })
@@ -359,6 +375,12 @@ impl TunnelForwarder for WorkerTunnelHub {
                 match tokio::time::timeout(timeout, stream.events_rx.recv()).await {
                     Ok(Some(InboundStreamEvent::Data { data, eof })) => {
                         let len = data.len();
+                        if out.len().saturating_add(len) > MAX_DISPATCH_RESPONSE_BYTES {
+                            stream.cancel("dispatch response exceeded 10 MiB cap").await;
+                            return Err(RouterError::PayloadTooLarge {
+                                max_bytes: MAX_DISPATCH_RESPONSE_BYTES,
+                            });
+                        }
                         out.extend_from_slice(&data);
                         if len > 0 {
                             let _ = stream.send_window_update(len as u32).await;
@@ -369,6 +391,7 @@ impl TunnelForwarder for WorkerTunnelHub {
                     }
                     Ok(Some(InboundStreamEvent::Trailer(_))) => break,
                     Ok(Some(InboundStreamEvent::Canceled(reason))) => {
+                        stream.mark_finished();
                         return Err(RouterError::UpstreamUnavailable(format!(
                             "worker canceled stream: {reason}"
                         )));
@@ -380,6 +403,7 @@ impl TunnelForwarder for WorkerTunnelHub {
                     }
                 }
             }
+            stream.mark_finished();
 
             Ok(DispatchResponse {
                 status: head.status,
@@ -425,14 +449,24 @@ async fn handle_worker_ws(
         Err(err) => return err.into_response(),
     };
 
-    let node_id = headers
+    // Ticket-bound `meta.node_id` is authoritative; header `x-grandkeep-node-id` may NEVER override it.
+    let header_node_id = headers
         .get("x-grandkeep-node-id")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or(meta.node_id.clone())
-        .unwrap_or_else(|| meta.sub.clone());
+        .filter(|s| !s.is_empty());
+
+    let node_id = match (meta.node_id.as_deref(), header_node_id) {
+        (Some(bound), Some(hdr)) if bound != hdr => {
+            return RouterError::Forbidden(format!(
+                "x-grandkeep-node-id '{hdr}' does not match signed WS ticket node_id '{bound}'"
+            ))
+            .into_response();
+        }
+        (Some(bound), _) => bound.to_string(),
+        (None, Some(hdr)) => hdr.to_string(),
+        (None, None) => meta.sub.clone(),
+    };
 
     let capabilities = headers
         .get("x-grandkeep-capabilities")
@@ -585,7 +619,19 @@ async fn handle_worker_socket(
                 if let Some(st) = conn.streams.get(&stream_id) {
                     let tx = st.event_tx.clone();
                     drop(st);
-                    let _ = tx.send(InboundStreamEvent::Data { data, eof }).await;
+                    if let Err(err) = tx.try_send(InboundStreamEvent::Data { data, eof }) {
+                        let reason = match err {
+                            mpsc::error::TrySendError::Full(_) => {
+                                "stream consumer backpressure exceeded"
+                            }
+                            mpsc::error::TrySendError::Closed(_) => "stream consumer closed",
+                        };
+                        conn.streams.remove(&stream_id);
+                        let _ = out_tx.try_send(TunnelFrame::CancelStream {
+                            stream_id,
+                            reason: reason.into(),
+                        });
+                    }
                 }
             }
             TunnelFrame::WindowUpdate {
@@ -604,17 +650,24 @@ async fn handle_worker_socket(
                 if let Some(st) = conn.streams.get(&stream_id) {
                     let tx = st.event_tx.clone();
                     drop(st);
-                    let _ = tx
-                        .send(InboundStreamEvent::Trailer(TrailerInfo {
+                    if tx
+                        .try_send(InboundStreamEvent::Trailer(TrailerInfo {
                             sha256_hex,
                             total_bytes,
                         }))
-                        .await;
+                        .is_err()
+                    {
+                        conn.streams.remove(&stream_id);
+                        let _ = out_tx.try_send(TunnelFrame::CancelStream {
+                            stream_id,
+                            reason: "stream consumer closed/full on trailer".into(),
+                        });
+                    }
                 }
             }
             TunnelFrame::CancelStream { stream_id, reason } => {
                 if let Some((_, st)) = conn.streams.remove(&stream_id) {
-                    let _ = st.event_tx.send(InboundStreamEvent::Canceled(reason)).await;
+                    let _ = st.event_tx.try_send(InboundStreamEvent::Canceled(reason));
                 }
             }
             TunnelFrame::OpenStream { .. } => {

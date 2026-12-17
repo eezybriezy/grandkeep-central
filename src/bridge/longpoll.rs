@@ -114,6 +114,10 @@ impl LongPollBroker {
             guard.drain(..).collect()
         };
 
+        let notified = queue.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         let immediate = drain_now(&queue);
         if !immediate.is_empty() || wait.is_zero() {
             return immediate;
@@ -126,7 +130,7 @@ impl LongPollBroker {
         tokio::select! {
             biased;
             _ = token.cancelled() => Vec::new(),
-            _ = queue.notify.notified() => drain_now(&queue),
+            _ = &mut notified => drain_now(&queue),
             _ = &mut sleep => drain_now(&queue),
         }
     }

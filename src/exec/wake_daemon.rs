@@ -509,6 +509,10 @@ impl WakeSleepDaemon {
             std::collections::HashMap::new();
         let mut active_dispatches: std::collections::HashMap<u64, (String, Vec<u8>)> =
             std::collections::HashMap::new();
+        let mut get_windows: std::collections::HashMap<
+            u64,
+            Arc<crate::bridge::frames::FlowWindow>,
+        > = std::collections::HashMap::new();
 
         loop {
             tokio::select! {
@@ -545,6 +549,10 @@ impl WakeSleepDaemon {
                                     } else if method == "GET" {
                                         let store = self.transfer_store.clone();
                                         let tx = out_tx.clone();
+                                        let win = Arc::new(crate::bridge::frames::FlowWindow::new(
+                                            crate::bridge::frames::DEFAULT_STREAM_WINDOW,
+                                        ));
+                                        get_windows.insert(stream_id, win.clone());
                                         tokio::spawn(async move {
                                             match store.read_file_chunks(&meta.path, meta.offset).await {
                                                 Ok((chunks, sha, total)) => {
@@ -555,12 +563,19 @@ impl WakeSleepDaemon {
                                                     }).await;
                                                     let len = chunks.len();
                                                     for (seq, chunk) in chunks.into_iter().enumerate() {
-                                                        let _ = tx.send(TunnelFrame::DataChunk {
-                                                            stream_id,
-                                                            seq: seq as u64,
-                                                            data: chunk,
-                                                            eof: seq + 1 == len,
-                                                        }).await;
+                                                        let mut off = 0usize;
+                                                        while off < chunk.len() {
+                                                            let granted = win.acquire(chunk.len() - off).await;
+                                                            let end = off + granted;
+                                                            let is_last = seq + 1 == len && end == chunk.len();
+                                                            let _ = tx.send(TunnelFrame::DataChunk {
+                                                                stream_id,
+                                                                seq: seq as u64,
+                                                                data: chunk.slice(off..end),
+                                                                eof: is_last,
+                                                            }).await;
+                                                            off = end;
+                                                        }
                                                     }
                                                     let _ = tx.send(TunnelFrame::TrailerSha256 {
                                                         stream_id,
@@ -642,9 +657,15 @@ impl WakeSleepDaemon {
                                 });
                             }
                         }
+                        TunnelFrame::WindowUpdate { stream_id, credit_bytes } => {
+                            if let Some(win) = get_windows.get(&stream_id) {
+                                win.add_credit(credit_bytes as usize);
+                            }
+                        }
                         TunnelFrame::CancelStream { stream_id, .. } => {
                             active_puts.remove(&stream_id);
                             active_dispatches.remove(&stream_id);
+                            get_windows.remove(&stream_id);
                         }
                         TunnelFrame::Ping { ts_ms } => {
                             let _ = out_tx.send(TunnelFrame::Pong { ts_ms }).await;
