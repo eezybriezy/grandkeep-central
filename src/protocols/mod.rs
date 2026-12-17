@@ -196,12 +196,24 @@ pub fn build_full_router(
     allowed_cors_origins: &[String],
     extra_transfer_routes: Option<Router>,
 ) -> Router {
+    build_full_router_with_bridge(state, allowed_cors_origins, None, extra_transfer_routes)
+}
+
+pub fn build_full_router_with_bridge(
+    state: ProtocolState,
+    allowed_cors_origins: &[String],
+    extra_control_routes: Option<Router>,
+    extra_transfer_routes: Option<Router>,
+) -> Router {
     let edge_state = crate::edge::EdgeState {
         auth: state.auth.clone(),
         shutdown: state.shutdown.clone(),
         build_info: state.build_info.clone(),
     };
-    let control = build_control_routes(state.clone());
+    let mut control = build_control_routes(state.clone());
+    if let Some(extra) = extra_control_routes {
+        control = control.merge(extra);
+    }
     let v1 = build_v1_routes(state);
     crate::edge::build_core_router(
         edge_state,

@@ -11,7 +11,7 @@ use grandkeep_server::dispatch::registry::NodeRegistry;
 use grandkeep_server::edge::serve;
 use grandkeep_server::edge::shutdown::ShutdownCoordinator;
 use grandkeep_server::error::AppError;
-use grandkeep_server::protocols::{ProtocolState, build_full_router};
+use grandkeep_server::protocols::ProtocolState;
 use grandkeep_server::providers::tier::TierRouter;
 use grandkeep_server::secret::{AdcTokenProvider, SecretLoader};
 use grandkeep_server::store::Store;
@@ -106,18 +106,76 @@ async fn run() -> Result<(), AppError> {
     });
 
     let protocol_state = ProtocolState::new(
-        auth,
+        auth.clone(),
         shutdown.clone(),
         info.clone(),
         tiers,
-        registry,
-        dispatcher,
+        registry.clone(),
+        dispatcher.clone(),
         TaskRepo::new(store.clone()),
         SessionRepo::new(store.clone()),
         InboxRepo::new(store),
         settings.mcp_stateful,
     );
-    let router = build_full_router(protocol_state, &settings.allowed_cors_origins, None);
+
+    // Wire PubSubWakeBus if gcp_project is configured
+    if let Some(ref project) = settings.gcp_project {
+        let wake_adc = match settings.profile {
+            Profile::Cloud | Profile::Vm => {
+                AdcTokenProvider::metadata_server(reqwest::Client::new())
+            }
+            Profile::Local => AdcTokenProvider::gcloud_cli(),
+        };
+        let wake_bus = Arc::new(grandkeep_server::bridge::pubsub_wake::PubSubWakeBus::new(
+            project,
+            "swarm-wake",
+            settings.profile.as_str(),
+            wake_adc,
+        ));
+        *protocol_state.wake_publisher.write().await = Some(wake_bus);
+    }
+
+    // Wire Layer 5 NAT bridge (/ws/worker, /transfer/*, /worker/poll)
+    let ws_idle_close = settings.ws_idle_close_secs.map(Duration::from_secs);
+    let bridge = grandkeep_server::bridge::BridgeState::new(
+        auth.clone(),
+        shutdown.clone(),
+        registry,
+        ws_idle_close,
+        protocol_state.wake_publisher.clone(),
+    );
+    #[cfg(feature = "worker-tunnel")]
+    dispatcher.attach_tunnel(bridge.hub.clone()).await;
+
+    // Wire Layer 6 Executor: strictly Executor::None on Cloud/VM; RingSandbox on Local
+    let executor = match settings.profile {
+        Profile::Cloud | Profile::Vm => grandkeep_server::exec::Executor::None,
+        Profile::Local => {
+            #[cfg(feature = "local-exec")]
+            {
+                grandkeep_server::exec::Executor::RingSandbox(Arc::new(
+                    grandkeep_server::exec::ring_sandbox::RingSandboxExecutor::new(
+                        &settings.data_dir,
+                        None,
+                        Some(auth),
+                        true,
+                    ),
+                ))
+            }
+            #[cfg(not(feature = "local-exec"))]
+            {
+                grandkeep_server::exec::Executor::None
+            }
+        }
+    };
+    *protocol_state.rust_executor.write().await = Some(Arc::new(executor));
+
+    let router = grandkeep_server::protocols::build_full_router_with_bridge(
+        protocol_state,
+        &settings.allowed_cors_origins,
+        Some(bridge.control_routes()),
+        bridge.transfer_routes(),
+    );
 
     let listener = TcpListener::bind(settings.bind)
         .await

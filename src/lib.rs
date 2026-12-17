@@ -4,6 +4,7 @@ pub mod config;
 pub mod dispatch;
 pub mod edge;
 pub mod error;
+pub mod exec;
 pub mod protocols;
 pub mod providers;
 pub mod secret;
