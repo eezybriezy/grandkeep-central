@@ -1,11 +1,27 @@
 # Bifrost Feature Comparison
 
-Reference comparison tracking parity, intentional differences, and target capabilities relative to **Bifrost**.
+Reference comparison tracking adopted patterns, intentional divergences, and target capabilities between Go **Bifrost** (used as an architectural yardstick per `comparison.md` and `07-joint-blueprint.md`) and Rust **Grandkeep Central** (`grandkeep-server`).
 
-## Feature Matrix
-| Area / Feature | Bifrost | Grandkeep Central | Status | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| *TBD* | | | Planned | Awaiting feature list & scope |
+## Feature Matrix (14-Area Parity & Divergence)
 
-## Key Design Differences
-*To be documented as components are compared and built.*
+| # | Area / Feature | Bifrost (Go Reference) | Grandkeep Central (Rust `grandkeep-server`) | Status | Notes |
+|---:|:---|:---|:---|:---|:---|
+| 1 | **Runtime & Binary Footprint** | Go binary with SQLite/Postgres/CGO options; optional VM host | 100% pure Rust (`rustls` + `redb` + Firestore REST v1 over `reqwest`); zero OpenSSL / `libsqlite3` / CGO / `tonic`; ~15–25 MB `distroless`/`musl` image | Planned (Slices 0, 8) | Eliminates Cloud SQL `\$10+/mo` minimum and enables Cloud Run scale-to-zero |
+| 2 | **Provider Trait Surface** | 30+ provider interface methods covering broad SaaS surface | Focused 6-method interface (`chat`, `chat_stream`, `embeddings`, `images`, `models`, `health`) + `ProviderCaps` flags | Planned (Slice 4) | Right-sized to Gemini, Vertex (Ph 2), OpenAI-compat/WSL `llama.cpp`, and ComfyUI (Ph 2) |
+| 3 | **Model Routing & Defaults** | Supports virtual models, aliases, and fallback routing | **Explicit `model` required**; unknown/missing returns `404` + valid list; **zero silent `router` default** | Planned (Slice 4) | Prevents the `:8081` embeddings-only server poisoning incident |
+| 4 | **Key Pool, Retry & Circuit Breaker** | Per-provider key pools, backoff retries, fallback orchestration | Adopted: per-tier key pool (`grandkeep-aiza-key-1`/`2` on 429/5xx), jittered backoff, passive `CircuitBreaker`, idempotent pre/post hooks | Planned (Slice 4) | Fallback re-runs only cheap, idempotent pre/post accumulator steps |
+| 5 | **Upstream Health & Poisoning Guard** | Passive health checks / provider tracking | Zero-token `GET /v1beta/models` probe for paid Gemini + **1-token local chat canary** quarantining misconfigured local endpoints | Planned (Slice 4) | Never burns paid Gemini credits idling; quarantines `:8081`-style chat failures |
+| 6 | **SSE Streaming & Metrics** | `StreamAccumulator` keyed by request ID; streaming metrics | Adopted `StreamAccumulator` keyed by `request_id` + zero-remarshal SSE byte passthrough + 15s `: keepalive` + `60s` per-chunk idle timeout | Planned (Slices 3, 4) | Dedicated streaming `reqwest` client with no total timeout; survives GFE/NAT pauses |
+| 7 | **Config Schema & Fail-Loud Boot** | Strict config validation + `"env.<VAR>"` secret indirection | Adopted fail-loud validation; mandatory `--profile cloud\|local\|vm`, `Settings` precedence, `deny_unknown_fields` TOML, zeroized `Secret` | Planned (Slice 0) | Unknown TOML keys error; explicit profile overrides log a clear warning |
+| 8 | **State Persistence** | SQLite or Postgres stores (requires Cloud SQL or VM disk) | Unified `enum Store { Firestore, Redb }` with opaque `Version` CAS, atomic `take`, 900 KiB & key bounds, typed repos | Planned (Slice 1) | Runs \$0/mo on Firestore `FREE_TIER` (cloud) and `<data_dir>/state.redb` (local) |
+| 9 | **Auth & Credential Plane** | `"env.<VAR>"` config key indirection | GCP Secret Manager (`--set-secrets` / RAM `gcloud` fetch), `kid`-rotated `vault-oauth` (`<=15m`), 30s single-use WS tickets, GitHub HMAC | Planned (Slice 2) | Hardens `SREVAR`, `/ws/acp`, `/a2a`, and `/v1/*` behind constant-time verification |
+| 10 | **A2A Protocol** | Supports A2A including dual-port gRPC/HTTP modes | HTTP JSON-RPC `/a2a` + sanitized `agent-card.json` (no private LAN IPs), `Expect::Absent` `message/send`, SSE `message/stream` & `tasks/resubscribe`, `input-required` | Planned (Slice 5) | Replaces SREVAR echo stub; `tasks/resubscribe` recovers Cloud Run cold starts |
+| 11 | **MCP Protocol** | Supports `stdio` MCP subprocesses and HTTP modes | Pinned `2025-03-26`; stateless single-`POST` default (`202` notifications); stateful `Mcp-Session-Id` + `GET` SSE gated to safe modes (`local`/`vm`/`max-instances=1`) | Planned (Slice 5) | `stdio` remains local via `grandlink-bridge.exe` (separate in v1) |
+| 12 | **ACP Coding Workbench** | Not built-in | Authenticated `/ws/acp` (`Sec-WebSocket-Protocol` ticket + CSWSH `Origin`), 12-turn persisted `session/load`, **zero auto-grant** on permissions (`input-required`) | Planned (Slice 5) | Survives Cloud Run scale-to-zero and closes `acp-bridge.mjs` permission hole |
+| 13 | **NAT Traversal & File Streaming** | None (assumes reachable upstreams / local host) | Two-stage Cloud-to-Local bridge: `swarm-wake` Pub/Sub + `/ws/worker` mux (~15m cloud idle-close) + `/transfer/{node_id}` & `/transfer/fleet` + `WakeSleepDaemon` | Planned (Slices 6, 7) | Outbound 443 control & disk/fleet streaming without VPN/TUN or GCS hops |
+| 14 | **Upstream Test Mocking** | `mocker` upstream test double for failover CI | Adopted: deterministic `MockProvider` for key failover, circuit breaker, chunk stall, and `:8081` canary CI | Planned (Slices 4, 8) | Enables full offline CI without paid Gemini calls |
+
+## Key Design Decisions & Guardrails
+- **Reference Yardstick, Not Sidecar:** `grandkeep-server` implements Bifrost's resilience lessons directly in Rust rather than running Go Bifrost as an extra Cloud Run or VM service in v1 (though Bifrost remains documented for any future all-in-one VM comparison).
+- **Single-Port Cloud Run Compatibility:** Features requiring multiple ports (A2A gRPC), local OS `stdio` child processes, or 24/7 unbilled WebSockets are cleanly scoped to `--profile local` / `--profile vm` or kept out of v1 (`grandlink-bridge.exe`).
+- **Pre-Cutover Hygiene:** Verify real keys in legacy `v1-gateway/secrets.env` and `STUDIO_COOKIE` in `a2a-relay/relay.env` only after Cloud Run passes the 9-step WAN smoke gate.
