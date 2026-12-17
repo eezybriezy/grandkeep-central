@@ -29,7 +29,7 @@ dev-env-file = ["dep:dotenvy"]
 
 [dependencies]
 # --- Layer 1: Edge, HTTP/2, SSE, WebSockets, Graceful 10s SIGTERM Drain ---
-tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal", "process", "fs", "io-util"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 axum = { version = "0.8.9", features = ["ws", "http2", "macros"] }
 tower = { version = "0.5.3", features = ["limit", "timeout"] }
@@ -71,6 +71,7 @@ dotenvy = { version = "0.15.7", optional = true }
 [dev-dependencies]
 # Conformance suites: Store (redb + Firestore), Auth Matrix, A2A/MCP/ACP wire fixtures, MockProvider
 tower = { version = "0.5.3", features = ["util"] }
+tokio = { version = "1.54.2", features = ["test-util"] }
 tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
 rand = "0.10.5"
 
