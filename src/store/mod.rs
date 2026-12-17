@@ -232,12 +232,11 @@ impl Store {
 
     pub async fn delete(&self, ns: Namespace, key: &str) -> Result<bool, StoreError> {
         validate_key(key)?;
-        let now = now_unix_secs();
         match self {
             #[cfg(feature = "store-firestore")]
             Self::Firestore(fs) => fs.delete(ns, key).await,
             #[cfg(feature = "store-redb")]
-            Self::Redb(db) => db.delete(ns, key, now).await,
+            Self::Redb(db) => db.delete(ns, key, now_unix_secs()).await,
         }
     }
 

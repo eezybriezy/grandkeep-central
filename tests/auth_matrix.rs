@@ -830,3 +830,92 @@ async fn github_webhook_hmac_and_delivery_retry_vs_replay() {
     assert_eq!(v3["status"], "duplicate_ignored");
     assert_eq!(processed.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn all_nine_audiences_and_scopes_matrix() {
+    let (auth, _guard) = make_auth_service(true, 60);
+    let now = now_unix_secs();
+
+    let cases: &[(Audience, &str, Audience)] = &[
+        (Audience::V1, "llm:invoke", Audience::A2a),
+        (Audience::A2a, "a2a:invoke", Audience::Mcp),
+        (Audience::Mcp, "mcp:invoke", Audience::Acp),
+        (Audience::Acp, "acp:ws", Audience::Worker),
+        (Audience::Worker, "worker:connect", Audience::Dispatch),
+        (Audience::Dispatch, "dispatch:invoke", Audience::Nodes),
+        (Audience::Nodes, "nodes:register", Audience::Inbox),
+        (Audience::Inbox, "inbox:write", Audience::Servant),
+        (Audience::Servant, "exec:session", Audience::V1),
+    ];
+
+    for &(aud, scope, wrong_aud) in cases {
+        // 1. Valid audience + required scope -> succeeds
+        let (good_tok, _) = mint_token(
+            &auth.keyring,
+            "matrix-caller",
+            aud,
+            vec![scope.to_string()],
+            300,
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+        let mut h_good = HeaderMap::new();
+        h_good.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {good_tok}")).unwrap(),
+        );
+        let verified = auth
+            .verify_vault_request(&h_good, aud, Some(scope), true)
+            .await
+            .unwrap();
+        assert_eq!(verified.aud, aud);
+
+        // 2. Wrong audience -> 403 Forbidden
+        let (wrong_aud_tok, _) = mint_token(
+            &auth.keyring,
+            "matrix-caller",
+            wrong_aud,
+            vec![scope.to_string()],
+            300,
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+        let mut h_wrong_aud = HeaderMap::new();
+        h_wrong_aud.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {wrong_aud_tok}")).unwrap(),
+        );
+        let err_aud = auth
+            .verify_vault_request(&h_wrong_aud, aud, Some(scope), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err_aud.status_code(), StatusCode::FORBIDDEN);
+
+        // 3. Correct audience, missing required scope -> 403 Forbidden
+        let (missing_scope_tok, _) = mint_token(
+            &auth.keyring,
+            "matrix-caller",
+            aud,
+            vec!["unrelated:scope".to_string()],
+            300,
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+        let mut h_missing_scope = HeaderMap::new();
+        h_missing_scope.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {missing_scope_tok}")).unwrap(),
+        );
+        let err_scope = auth
+            .verify_vault_request(&h_missing_scope, aud, Some(scope), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err_scope.status_code(), StatusCode::FORBIDDEN);
+    }
+}

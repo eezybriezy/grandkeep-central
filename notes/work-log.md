@@ -1,8 +1,9 @@
 # Work Log
 
 ## Current Status
-- **Phase:** Distilled implementation planning & desk-agent cross-review
-- **Active:** Distilled 9-slice plan (`Slice 0`..`Slice 8`) published to `notes/slices/`, `docs/handoff/notes-remote/`, and `gs://grandkeep-hosted-temp-junk/handoff/notes-remote/` for review by `gemini-local` and `subq`
+- **Phase:** Wave 3 implementation (Pre-Wave-3 hardening from `GKS-001-WAVE12-REVIEW` + Slices 6, 7 & 8)
+- **Completed:** Wave 1 (Slices 0–3: `4e3117a`, `084416e`, `32fd52e`, `68faefa`) and Wave 2 (Slices 4–5: `798d6f0`, `248ef73`) pushed to `origin/chore/env-setup-and-handoff` (PR #1, 43/43 tests passing)
+- **Active:** Folding in `GKS-001-WAVE12-REVIEW` checklist items (9-audience auth matrix, cloud feature-gate build, live Firestore check) and building Slices 6–8
 
 ## Next Steps
 - [x] Receive toolchain TOML/list and system dependency requirements
@@ -11,8 +12,10 @@
 - [x] Persist setup (`.agents/environment.json`) and open PR #1
 - [x] Review `docs/handoff/notes-subq/comparison.md` and populate `notes/bifrost-comparison.md`
 - [x] Distill 9-slice implementation plan (`notes/slices/00-index.md` + `slice-00..08`) and sync to shared handoff locations (`notes-remote/`)
-- [ ] Incorporate desk-agent review feedback (`gemini-local` / `subq`) on `notes-remote/` checkpoints
-- [ ] Begin Slice 0 + Slice 1 implementation (`Cargo.toml` `tokio` feature update, `src/lib.rs`, `config`/`secret`/`error`/`telemetry`, and `Store` parity)
+- [x] Complete Wave 1 (Slices 0–3) and Wave 2 (Slices 4–5) with 43/43 passing tests
+- [x] Review desk-agent feedback (`GKS-001-WAVE12-REVIEW` from SubQ & Gemini-local)
+- [ ] Pre-Wave-3 hardening (9-audience auth matrix, cloud feature-gate verification, live Firestore conformance check)
+- [ ] Complete Wave 3 (Slice 6 bridge/transfer, Slice 7 local exec & wake daemon, Slice 8 Dockerfile & conformance/WAN scripts)
 
 ---
 
@@ -35,10 +38,10 @@
 ### Wave 1 Implementation Milestones (Slices 0–3)
 - **Planning & Mirroring (`dfe66e6`)**: Created `notes/prelim-build-plan.md`, `notes/slices/00-index.md`, `slice-00..08.md`, `notes/architecture.md`, and `notes/bifrost-comparison.md`; mirrored to `docs/handoff/notes-remote/`, `~/grandkeep-handoff/notes-remote/`, and `gs://grandkeep-hosted-temp-junk/handoff/notes-remote/`.
 - **Slice 0 — Foundation & Config (`4e3117a`)**: Added `src/{lib,main,util,error,secret,config,telemetry}.rs` (strict TOML `deny_unknown_fields`, profile precedence `flags > env > toml > defaults`, Cloud vs Local env separation, `SecretString` redaction, `BuildInfo`). Verified `cargo test --lib` (10 passed).
-- **Slice 1 — Persistence Layer (`084416e`)**: Added `src/store/{mod,redb_store,firestore,repos}.rs` + `tests/store_conformance.rs` (pure Rust `redb` + Firestore REST v1 CAS, `NodeRepo`, `TaskRepo`, `SessionRepo`, `InboxRepo`, `ReplayRepo`). Verified `cargo test --test store_conformance` (3 passed).
+- **Slice 1 — Persistence Layer (`084416e`)**: Added `src/store/{mod,redb_store,firestore,repos}.rs` + `tests/store_conformance.rs` (pure Rust `redb` + Firestore REST v1 CAS, `NodeRepo`, `TaskRepo`, `SessionRepo`, `InboxRepo`, `ReplayRepo`). Verified `cargo test --test store_conformance` (3 passed: `redb` + Firestore REST mock + live-gated test).
 - **Slice 2 — Identity & Auth Boundaries (`32fd52e`)**: Added `src/auth/{mod,keyring,tokens,tickets,github,middleware}.rs` + `tests/auth_matrix.rs` (HMAC-SHA256 vault keyring + `/auth/token`, single-use WS ticket & Origin CSWSH guard, `/v1/*` dual auth + sliding-window rate limiter, GitHub raw-body HMAC + delivery claim/finish). Verified `cargo test --test auth_matrix` (5 passed).
-- **Slice 3 — Edge, Probes, SSE & Drain (Wave 1 Complete)**: Added `src/edge/{mod,shutdown,probes,sse,limits}.rs`, wired `edge::serve` in `src/main.rs`, and added `tests/edge_shutdown.rs` (`/healthz`, `/readyz`, `/version`, 15s SSE keepalive w/ proxy anti-buffering headers, per-surface body caps 2 MiB / 10 MiB / transfer uncapped, request ID & origin CORS, SIGTERM/ctrl-c shutdown drain). Verified `cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-features` (32 passed: 22 unit + 5 auth + 2 edge + 3 store).
+- **Slice 3 — Edge, Probes, SSE & Drain (`68faefa`, Wave 1 Complete)**: Added `src/edge/{mod,shutdown,probes,sse,limits}.rs`, wired `edge::serve` in `src/main.rs`, and added `tests/edge_shutdown.rs` (`/healthz`, `/readyz`, `/version`, 15s SSE keepalive w/ proxy anti-buffering headers, per-surface body caps 2 MiB / 10 MiB / transfer uncapped, request ID & origin CORS, SIGTERM/ctrl-c shutdown drain). Verified `cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-features` (32 passed: 22 unit + 5 auth + 2 edge + 3 store).
 
 ### Wave 2 Implementation Milestones (Slices 4–5)
 - **Slice 4 — Providers & Dispatch (`798d6f0`)**: Exported `src/providers/{mod,tier,gemini,openai_compat,mock,vertex,comfy}.rs` and `src/dispatch/{mod,registry}.rs`, added `tests/providers_and_dispatch.rs`. Verified explicit `model` `404 ModelNotFound`, multi-key failover + `StreamAccumulator`, `:8081` local chat canary quarantine vs Gemini zero-token `/v1beta/models` probe, raw SSE passthrough + per-chunk idle timeout, and non-blocking `DashMap` + per-node `Semaphore` dispatch (38 total tests passing).
-- **Slice 5 — Front-Door Protocol Surfaces**: Implemented `src/protocols/{mod,v1,a2a,mcp,acp,webhooks,inbox}.rs` (`TaskEventHub`, `ApprovalHub`, `WakePublisher`/`RustExecRunner` seams), wired `build_full_router` into `src/main.rs`, and added `tests/protocols_and_routing.rs` (`/v1/*` + SSE, sanitized `agent-card.json` + idempotent `message/send` + `tasks/resubscribe`, MCP `2025-03-26` + `202` + gated SSE + 5 tools, ACP 12-turn `session/load` across reload + `input-required` permission gate + `Close(1001)`, GitHub webhook HMAC/replay/self-loop guard, `/api/inbox*`, `/nodes*`, `/dispatch`). Verified 43 total tests passing (`cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-features`).
+- **Slice 5 — Front-Door Protocol Surfaces (`248ef73`, Wave 2 Complete)**: Implemented `src/protocols/{mod,v1,a2a,mcp,acp,webhooks,inbox}.rs` (`TaskEventHub`, `ApprovalHub`, `WakePublisher`/`RustExecRunner` seams), wired `build_full_router` into `src/main.rs`, and added `tests/protocols_and_routing.rs` (`/v1/*` + SSE, sanitized `agent-card.json` + idempotent `message/send` + `tasks/resubscribe`, MCP `2025-03-26` + `202` + gated SSE + 5 tools, ACP 12-turn `session/load` across reload + `input-required` permission gate + `Close(1001)`, GitHub webhook HMAC/replay/self-loop guard, `/api/inbox*`, `/nodes*`, `/dispatch`). Verified 43 total tests passing (`cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-features`).
