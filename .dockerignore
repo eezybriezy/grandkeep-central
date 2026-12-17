@@ -1,0 +1,11 @@
+target/
+.git/
+.gitignore
+.agents/
+docs/
+notes/
+scripts/
+*.redb
+*.redb-*
+.env
+.env.*

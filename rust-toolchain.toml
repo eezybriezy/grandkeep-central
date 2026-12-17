@@ -1,0 +1,6 @@
+# Pinned to exact Windows + Remote Linux AGY release (commit 20ddd0171, 2026-11-25)
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy", "rust-src", "rust-analyzer"]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
+profile = "minimal"
