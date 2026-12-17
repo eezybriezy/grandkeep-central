@@ -24,3 +24,5 @@
 - Pulled handoff package from `gs://grandkeep-hosted-temp-junk/handoff/` into `~/grandkeep-handoff/` and integrated `rust-toolchain.toml`, `Cargo.toml`, `.cargo/config.toml`, `src/main.rs` stub, and `docs/handoff/`.
 - Installed `mold` (`2.30.0`), `musl-tools`, and Rust `1.100.1` (`rustfmt`, `clippy`, `rust-src`, `rust-analyzer`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`).
 - Configured `.agents/hooks.json` (`PostInvocation`) + `scripts/track-toolchain-usage.py` for toolchain usage tracking.
+- Added `.agents/environment.json` (verified idempotent) and opened PR #1 (`chore/env-setup-and-handoff`).
+- Synced updated `07-joint-blueprint.md` and `brie-informative.md` from `gs://grandkeep-hosted-temp-junk/handoff/` (added `/transfer/{node_id}` & `/transfer/fleet` chunked file streaming over `/ws/worker` and Local Fleet Wake/Sleep Daemon).

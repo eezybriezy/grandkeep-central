@@ -57,7 +57,7 @@ flowchart TD
 
   subgraph L5["Layer 5: Cloud-to-Local NAT Traversal Bridge"]
     PubSub["GCP Pub/Sub swarm-wake (Outbound Pull, 10 GB/mo Free)"]
-    Tunnel["/ws/worker Outbound Tunnel (Framed Streams + HTTP Long-Poll Fallback)"]
+    Tunnel["/ws/worker Outbound Tunnel (Dispatch, /transfer/* File Streams, Long-Poll Fallback)"]
     LAN["DirectHttp (Local Profile / Tailscale Fast Path)"]
     Disp --> PubSub
     Disp --> Tunnel
@@ -67,10 +67,13 @@ flowchart TD
   end
 
   subgraph L6["Layer 6: Execution & Local Compute (PC / WSL)"]
+    WakeDaemon["Local Wake/Sleep Daemon (Fleet Lifecycle + Contained Mailbox Model)"]
     Ring["Executor::RingSandbox & rust-servant (Big Disk + Cargo Toolchain)"]
     Llama["WSL llama.cpp & ComfyUI (Local GPUs)"]
     GLink["grandlink-bridge.exe (Local Windows stdio MCP, Separate in v1)"]
-    PubSub --> Ring
+    PubSub --> WakeDaemon
+    WakeDaemon --> Ring
+    WakeDaemon --> Llama
     Tunnel --> Ring
     LAN --> Ring
     Tunnel --> Llama
@@ -144,17 +147,18 @@ flowchart TD
 
 ---
 
-### Layer 5 — Cloud-to-Local NAT Traversal Bridge (How Cloud Pokes Your PCs)
-- **Role:** Connects your hosted hub to your home PCs/WSL **with zero open home firewall ports** and **zero 24/7 Cloud Run WebSocket billing**.
+### Layer 5 — Cloud-to-Local NAT Traversal Bridge (How Cloud Pokes & Streams to Your PCs)
+- **Role:** Connects your hosted hub to your home PCs/WSL **with zero open home firewall ports**, **zero 24/7 Cloud Run WebSocket billing**, and **direct real-time file streaming** across seats.
 - **Two-Stage Cloud Bridge:**
   1. **Wake Plane (`GCP Pub/Sub` `swarm-wake`):** Your PCs pull `swarm-wake-local` (and remote Unix pulls `swarm-wake-remote`) outbound over GCP IAM (10 GB/mo Always Free). Cloud Run scales cleanly to **0 instances** when idle.
-  2. **Active Tunnel (`/ws/worker` + HTTP Long-Poll Fallback):** When awakened for active work (or 24/7 if using `--profile vm` on an Always Free `e2-micro`), your local PC dials outbound to `/ws/worker` with a one-time WS ticket. Framed multiplexing carries `/dispatch`, A2A, MCP, and WSL `llama.cpp` requests down the tunnel and idle-closes after ~15m on Cloud Run.
+  2. **Active Tunnel (`/ws/worker` + HTTP Long-Poll Fallback):** When awakened for active work (or 24/7 if using `--profile vm` on an Always Free `e2-micro`), your local PC dials outbound to `/ws/worker` with a one-time WS ticket. Framed multiplexing carries `/dispatch`, A2A, MCP, WSL `llama.cpp` requests, and **chunked `/transfer/{node_id}` / `/transfer/fleet` file streams** (manage local disks from any seat without GCS/Drive hops or TUN/LocalSend multicast) and idle-closes after ~15m on Cloud Run.
 - **Local Fast Path:** Under `--profile local` (or Tailscale), `NodeInfo` uses `DirectHttp` directly on LAN.
 
 ---
 
-### Layer 6 — Execution & Local Compute (Where Heavy Disk, GPUs & Cargo Live)
-- **Role:** Keeps dangerous or heavy compute off the small cloud hub and on your real hardware.
+### Layer 6 — Execution & Local Compute (Where Heavy Disk, GPUs, Wake/Sleep & Cargo Live)
+- **Role:** Keeps dangerous or heavy compute off the small cloud hub and on your real hardware, while letting remote seats control your local disks and fleet lifecycle.
+- **Local Fleet Wake/Sleep Daemon:** A lightweight local daemon (optionally hosting a contained local mailbox model) pulls `swarm-wake` / `/ws/worker` outbound to wake, coordinate, or sleep local fleet nodes and models on demand.
 - **`Executor` Trait:**
   - `Executor::None` on `--profile cloud` and `--profile vm` (no local shell in the cloud hub!).
   - `Executor::RingSandbox` / `RustServant` on `--profile local` (WSL ring confinement `operator`/`agent-admin`/`worker`/`swarm`, isolated worktrees, per-session `aud=servant` tokens, full Rust toolchain on your big disk).

@@ -80,8 +80,10 @@ flowchart LR
   - `GeminiProvider`: `grandkeep-aiza-key-1`/`2` failover on 429/5xx, zero-token `/v1beta/models` probe (no paid canary), native `generateContent` image gen, `cachedContent` Context Caching passthrough.
   - `VertexProvider` (Phase 2): ADC against `us-central1-aiplatform.googleapis.com`.
   - `MockProvider`: Zero-cost test upstream for failover/circuit-breaker CI.
-- **Streaming & Limits:** `Cache-Control: no-cache`, `X-Accel-Buffering: no`, SSE `: keepalive\n\n` every 15–20s; Axum body limits `2 MiB` (webhooks/MCP/A2A) and `10 MiB` (`/v1` multimodal).
-- **Dispatch & SREVAR Fixes:** `DashMap<NodeId, Arc<NodeHandle>>` + per-node semaphore (spawn forwards outside actor mailbox), no JSON body on `GET`, typed `RouterError`, explicit tunnel framing (req id, headers, streamed chunks, cancel, backpressure, timeout) + HTTP long-poll fallback.
+- **Streaming & Limits:** `Cache-Control: no-cache`, `X-Accel-Buffering: no`, SSE `: keepalive\n\n` every 15–20s; Axum body limits `2 MiB` (webhooks/MCP/A2A) and `10 MiB` (`/v1` multimodal), plus **streamed `/transfer/{node_id}` & `/transfer/fleet`** (bypassing small JSON caps via chunked streaming down `/ws/worker`).
+- **Dispatch, File Streaming & Local Wake/Sleep Daemon:** `DashMap<NodeId, Arc<NodeHandle>>` + per-node semaphore (spawn forwards outside actor mailbox), no JSON body on `GET`, typed `RouterError`, explicit tunnel framing (req id, headers, streamed chunks, cancel, backpressure, timeout) + HTTP long-poll fallback.
+  - **Direct File Streaming (`/transfer/{node_id}` & `/transfer/fleet`):** Any seat (remote Linux AGY, local PC, etc.) can stream files directly to/from any online PC disk or fleet in real time over `/ws/worker` (port `443` outbound—no TUN/VPN/LocalSend multicast needed; reserve `gs://grandkeep-hosted-temp-junk` for offline/async drops).
+  - **Local Fleet Wake/Sleep Daemon:** Local daemon (optionally backed by a contained local mailbox model) pulls `swarm-wake` / `/ws/worker` outbound to manage local PC/fleet wake/sleep cycles, allowing remote disk & toolchain management from anywhere.
 
 ---
 

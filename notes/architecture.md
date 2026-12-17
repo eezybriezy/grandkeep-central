@@ -15,3 +15,4 @@ Reference handoff specs are stored in [docs/handoff/](../docs/handoff/):
 | :--- | :--- | :--- | :--- |
 | 2026-12-16 | Track working notes in `notes/` with `AGENTS.md` pointer | Ensures continuity across remote agent sessions without polluting source trees | Accepted |
 | 2026-12-16 | Pin Rust `1.100.1` + `clang`/`mold` + pure-Rust crates (`rustls`, `redb`) | Matches Windows + Remote Linux AGY release, fast linking, zero OpenSSL/CGO deps | Accepted |
+| 2026-12-16 | Add `/transfer/{node_id}` & `/transfer/fleet` chunked streaming over `/ws/worker` + Local Wake/Sleep Daemon | Enables real-time remote disk/toolchain access and fleet wake/sleep over outbound 443 without VPN/TUN or GCS hops | Accepted |
