@@ -6,12 +6,16 @@ use tokio::net::TcpListener;
 
 use grandkeep_server::auth::AuthService;
 use grandkeep_server::config::{CliArgs, Profile, Settings, StoreBackendKind};
+use grandkeep_server::dispatch::Dispatcher;
+use grandkeep_server::dispatch::registry::NodeRegistry;
+use grandkeep_server::edge::serve;
 use grandkeep_server::edge::shutdown::ShutdownCoordinator;
-use grandkeep_server::edge::{EdgeState, build_core_router, serve};
 use grandkeep_server::error::AppError;
+use grandkeep_server::protocols::{ProtocolState, build_full_router};
+use grandkeep_server::providers::tier::TierRouter;
 use grandkeep_server::secret::{AdcTokenProvider, SecretLoader};
 use grandkeep_server::store::Store;
-use grandkeep_server::store::repos::ReplayRepo;
+use grandkeep_server::store::repos::{InboxRepo, NodeRepo, ReplayRepo, SessionRepo, TaskRepo};
 use grandkeep_server::telemetry::{BuildInfo, init_telemetry};
 
 #[tokio::main]
@@ -75,7 +79,7 @@ async fn run() -> Result<(), AppError> {
     };
 
     let store = Arc::new(store);
-    let replay_repo = ReplayRepo::new(store);
+    let replay_repo = ReplayRepo::new(store.clone());
     let auth = Arc::new(AuthService::new(
         &secrets,
         replay_repo,
@@ -85,18 +89,35 @@ async fn run() -> Result<(), AppError> {
         120,
     )?);
 
+    let tiers = Arc::new(TierRouter::from_settings(&settings, &secrets)?);
+    tiers.run_local_canaries().await;
+
+    let registry = Arc::new(NodeRegistry::new(NodeRepo::new(store.clone())));
+    let hydrated_nodes = registry
+        .hydrate_from_store()
+        .await
+        .map_err(|e| AppError::Store(e.to_string()))?;
+    let dispatcher = Arc::new(Dispatcher::new(registry.clone()));
+
     let shutdown = ShutdownCoordinator::new(Duration::from_secs(settings.drain_budget_secs));
     let signal_coord = shutdown.clone();
     tokio::spawn(async move {
         signal_coord.wait_for_os_signal().await;
     });
 
-    let edge_state = EdgeState {
+    let protocol_state = ProtocolState::new(
         auth,
-        shutdown: shutdown.clone(),
-        build_info: info.clone(),
-    };
-    let router = build_core_router(edge_state, &settings.allowed_cors_origins, None, None, None);
+        shutdown.clone(),
+        info.clone(),
+        tiers,
+        registry,
+        dispatcher,
+        TaskRepo::new(store.clone()),
+        SessionRepo::new(store.clone()),
+        InboxRepo::new(store),
+        settings.mcp_stateful,
+    );
+    let router = build_full_router(protocol_state, &settings.allowed_cors_origins, None);
 
     let listener = TcpListener::bind(settings.bind)
         .await
@@ -107,6 +128,7 @@ async fn run() -> Result<(), AppError> {
         version = info.version,
         bind = %settings.bind,
         store = ?settings.store,
+        hydrated_nodes,
         "grandkeep-server listening"
     );
 
