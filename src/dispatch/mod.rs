@@ -67,6 +67,17 @@ impl Dispatcher {
         node_id: &str,
         req: DispatchRequest,
     ) -> Result<DispatchResponse, RouterError> {
+        self.forward_with_bearer(node_id, req, None).await
+    }
+
+    /// Same as [`Self::forward`], additionally injecting a freshly minted downstream bearer token
+    /// (e.g. `aud=servant`) AFTER stripping any caller hub `Authorization` / `Cookie` headers.
+    pub async fn forward_with_bearer(
+        &self,
+        node_id: &str,
+        mut req: DispatchRequest,
+        downstream_bearer: Option<String>,
+    ) -> Result<DispatchResponse, RouterError> {
         let handle = self
             .registry
             .get(node_id)
@@ -85,7 +96,7 @@ impl Dispatcher {
 
             match transport {
                 NodeTransport::DirectHttp { base_url } => {
-                    forward_direct_http(&client, &base_url, req).await
+                    forward_direct_http(&client, &base_url, req, downstream_bearer.as_deref()).await
                 }
                 NodeTransport::OutboundWs { conn_id } => {
                     let Some(fwd) = tunnel else {
@@ -93,6 +104,17 @@ impl Dispatcher {
                             "no active worker tunnel for conn '{conn_id}'"
                         )));
                     };
+                    // Strip caller hub credentials before sending over tunnel; inject downstream bearer if provided.
+                    req.headers.retain(|(k, _)| {
+                        !matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "authorization" | "cookie" | "host" | "content-length"
+                        )
+                    });
+                    if let Some(tok) = downstream_bearer {
+                        req.headers
+                            .push(("authorization".to_string(), format!("Bearer {tok}")));
+                    }
                     fwd.forward_tunnel(&conn_id, req).await
                 }
             }
@@ -106,6 +128,7 @@ async fn forward_direct_http(
     client: &reqwest::Client,
     base_url: &str,
     req: DispatchRequest,
+    downstream_bearer: Option<&str>,
 ) -> Result<DispatchResponse, RouterError> {
     let method = Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
         .map_err(|_| RouterError::BadRequest(format!("invalid HTTP method '{}'", req.method)))?;
@@ -124,6 +147,9 @@ async fn forward_direct_http(
             continue;
         }
         builder = builder.header(k, v);
+    }
+    if let Some(tok) = downstream_bearer {
+        builder = builder.bearer_auth(tok);
     }
 
     // Never attach a JSON/body payload on GET or HEAD (fixes SREVAR GET-body bug).
