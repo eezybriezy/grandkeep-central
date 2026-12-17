@@ -1,7 +1,9 @@
 pub mod auth;
 pub mod config;
+pub mod dispatch;
 pub mod edge;
 pub mod error;
+pub mod providers;
 pub mod secret;
 pub mod store;
 pub mod telemetry;
